@@ -1,0 +1,165 @@
+version: '3.8'
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.1.5-alpine
+    container_name: genome-viz-clickhouse
+    environment:
+      - CLICKHOUSE_DB=genome_viz
+      - CLICKHOUSE_USER=default
+      - CLICKHOUSE_PASSWORD=
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./query-engine/src/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - genome-viz-network
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: genome-viz-postgres
+    environment:
+      - POSTGRES_DB=genome_viz
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./query-engine/src/db/postgres_init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d genome_viz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - genome-viz-network
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: genome-viz-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - genome-viz-network
+
+  vcf-parser:
+    build:
+      context: ./vcf-parser
+      dockerfile: Dockerfile
+    container_name: genome-viz-parser
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=8123
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - ./vcf-parser/uploads:/app/uploads
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - genome-viz-network
+    profiles:
+      - parser
+
+  query-engine:
+    build:
+      context: ./query-engine
+      dockerfile: Dockerfile
+    container_name: genome-viz-query
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=8123
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - genome-viz-network
+    restart: unless-stopped
+
+  analysis-service:
+    build:
+      context: ./analysis-service
+      dockerfile: Dockerfile
+    container_name: genome-viz-analysis
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=8123
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - API_HOST=0.0.0.0
+      - API_PORT=8001
+    ports:
+      - "8001:8001"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - genome-viz-network
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./visualization-frontend
+      dockerfile: Dockerfile
+    container_name: genome-viz-frontend
+    environment:
+      - VITE_API_URL=http://localhost:8000
+      - VITE_ANALYSIS_URL=http://localhost:8001
+    ports:
+      - "3000:80"
+    depends_on:
+      - query-engine
+      - analysis-service
+    networks:
+      - genome-viz-network
+    restart: unless-stopped
+
+volumes:
+  clickhouse-data:
+  postgres-data:
+  redis-data:
+
+networks:
+  genome-viz-network:
+    driver: bridge
